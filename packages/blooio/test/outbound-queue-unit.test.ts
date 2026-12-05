@@ -410,4 +410,29 @@ describe("OutboundQueue unit coverage (network scoping + safety kind)", () => {
     expect(sent).toHaveLength(0);
     expect(state.rows.get("half-hour-quiet")?.status).toBe("deferred_quiet_hours");
   });
+
+  test("enqueue parks a misplaced-plus recipient and drain never calls the provider for it", async () => {
+    const state: MockState = { rows: new Map(), convs: new Map(), lineSafety: new Map(), members: new Map(), queries: [] };
+    const sql = makeMockSql(state);
+    const clock = new SimClock(Date.UTC(2026, 9, 9, 16));
+    const sent: SendRequest[] = [];
+    const provider: ChannelAdapter = {
+      kind: "sim",
+      async send(req) { sent.push(req); return { providerMessageId: `sim:${req.idempotencyKey}`, status: "sent" }; },
+    };
+    const q = new OutboundQueue({
+      sql, clock, provider, line: LINE, app: "friends",
+      recipientWindowKey: recipientWindowHasher("synthetic-unit-secret"),
+      newChatsPerLinePerDay: 1000, perLinePerDay: 1000,
+      checks: { live: () => true },
+    });
+    await q.enqueue(sql, [
+      { id: "misplaced-plus", to: "555+1234567", kind: "transactional", text: "Reminder.", timeZone: NY },
+      { id: "valid-number", to: "+12125550101", kind: "transactional", text: "Reminder.", timeZone: NY },
+    ]);
+    expect(state.rows.get("misplaced-plus")?.status).toBe("parked_invalid_address");
+    await q.drain();
+    expect(sent.map(r => r.idempotencyKey)).toEqual(["tn:valid-number"]);
+    expect(state.rows.get("misplaced-plus")?.status).toBe("parked_invalid_address");
+  });
 });

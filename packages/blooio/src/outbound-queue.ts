@@ -310,6 +310,12 @@ export class OutboundQueue {
     const now = new Date(this.now);
     for (const i of items) {
       const to = normalizeAddress(i.to);
+      // A misplaced plus is refused by toE164/normalizeAddress (phone.ts), so park the row here:
+      // drain only sends pending/retry/deferred rows, and the provider must never see the mangled
+      // address. It wins over the leak park, whose staff release would otherwise re-queue it.
+      // Emails and chat:<id> targets are not phone-shaped and are untouched.
+      const rawTo = i.to.normalize("NFKC").trim();
+      const misplacedPlus = /^[\d\s+().\-]+$/.test(rawTo) && rawTo.includes("+") && !/^\+[^+]*$/.test(rawTo);
       const media = i.mediaUrls ?? [];
       if (media.length > 10 || media.some(u => !/^https:\/\/[^\s]+$/.test(u))) throw new Error(`outbound ${i.id}: attachments must be at most 10 https links`);
       const agent = isAgentInitiated(i.kind);
@@ -318,17 +324,17 @@ export class OutboundQueue {
       const fp = fingerprint(to, i.text, media, i.kind);
       // An agent-initiated message whose local time cannot be computed is parked, never sent at night. A text
       // the leak guard already failed is parked for staff at once: no send-time gate may end it before they see it.
-      const status = timed && !zone ? "parked_invalid_timezone" : i.leakReasons?.length ? "parked_leak_review" : "pending";
+      const status = misplacedPlus ? "parked_invalid_address" : timed && !zone ? "parked_invalid_timezone" : i.leakReasons?.length ? "parked_leak_review" : "pending";
       const row = {
         id: i.id, app_id: this.app, ...(this.o.network ? { network_id: this.o.network } : {}), member_id: i.memberId ?? null, line: this.line, to_address: to, kind: i.kind, body: i.text,
         media_urls: tx.array(media, "TEXT"), fingerprint: fp, opportunity_id: i.oppId ?? null, time_zone: zone ?? "UTC", status,
         ...(i.admissionContextHash ? { admission_context_hash: i.admissionContextHash } : {}),
         next_attempt_at: now, created_at: now, updated_at: now, ended_at: status === "pending" ? null : now,
-        note: status === "parked_leak_review" ? `leak: ${i.leakReasons!.join(",")}` : null,
+        note: status === "parked_leak_review" ? `leak: ${i.leakReasons!.join(",")}` : status === "parked_invalid_address" ? "invalid address: misplaced plus" : null,
       };
       const wrote = await tx`insert into platform.outbound ${tx(row)} on conflict (id) do nothing returning id`;
       if (wrote.length) {
-        if (status !== "pending") this.o.onAlert?.(i.id, status === "parked_leak_review" ? "leak_blocked" : "invalid_timezone");
+        if (status !== "pending") this.o.onAlert?.(i.id, status === "parked_leak_review" ? "leak_blocked" : status === "parked_invalid_address" ? "invalid_address" : "invalid_timezone");
         continue;
       }
       const [old] = await tx`select fingerprint from platform.outbound where id = ${i.id}`;
